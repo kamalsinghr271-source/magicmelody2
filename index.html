@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>RhymesVideo — Text → Song → Video</title>
+<style>
+  body{font-family:system-ui,Arial,Helvetica;margin:0;padding:16px;background:linear-gradient(#FFF7E8,#FFF1F9);color:#222}
+  h1{margin:0 0 8px;font-size:20px;color:#d84b7b;text-align:center}
+  label{display:block;margin-top:8px;font-size:13px;color:#444}
+  textarea,input,select,button{width:100%;box-sizing:border-box;padding:10px;margin-top:6px;border-radius:8px;border:1px solid #ddd;font-size:15px}
+  button{background:#ff6b6b;color:#fff;border:none;font-weight:700}
+  #preview{margin-top:14px;text-align:center}
+  canvas{width:100%;border-radius:10px;background:#fff}
+  .small{font-size:12px;color:#666;margin-top:6px}
+  .row{display:flex;gap:8px}
+  .col{flex:1}
+  a.download{display:inline-block;margin-top:8px;background:#2b8fef;color:#fff;padding:8px 12px;border-radius:8px;text-decoration:none}
+</style>
+</head>
+<body>
+  <h1>🎵 RhymesVideo — Text → Song → Video</h1>
+
+  <label>1) Paste your Hugging Face API token (optional — for real audio)</label>
+  <input id="hfToken" placeholder="hf_xxx... (optional but recommended for recorded audio)" />
+
+  <label>2) Hugging Face TTS model name (optional). e.g.: <em>facebook/fastspeech2</em> or any TTS model</label>
+  <input id="hfModel" placeholder="model name (optional)" />
+
+  <label>3) Enter your lyrics / story (each line = one scene)</label>
+  <textarea id="text" rows="6" placeholder="Chhoti si titli udi, ud ke bagiya me... (each new line -> next scene)"></textarea>
+
+  <div class="row">
+    <div class="col">
+      <label>Mode</label>
+      <select id="mode">
+        <option value="short">Short video (3s per line)</option>
+        <option value="long">Long video (6s per line)</option>
+      </select>
+    </div>
+    <div class="col">
+      <label>Style</label>
+      <select id="style">
+        <option value="cocomelon">3D Cartoon (playful)</option>
+        <option value="infobells">Infobells-like</option>
+        <option value="simple">Simple lyrics animation</option>
+      </select>
+    </div>
+  </div>
+
+  <label class="small">4) Controls</label>
+  <div class="row">
+    <button id="generateBtn" style="flex:1">🎬 Generate Video</button>
+    <button id="stopBtn" style="flex:1;background:#aaa">■ Stop</button>
+  </div>
+
+  <div id="status" class="small"></div>
+  <div id="preview"></div>
+
+<script>
+/*
+  Text->Audio->Canvas->Video pipeline (client-side).
+  - If HF token+model provided, code requests HF inference endpoint to get audio (wav/mp3).
+  - Then animate canvas showing each line (per scene) and record canvas + audio into a webm.
+  - If HF not provided, fallback to browser SpeechSynthesis playback (audio may not be captured in recording reliably).
+*/
+
+const generateBtn = document.getElementById('generateBtn');
+const stopBtn = document.getElementById('stopBtn');
+const statusEl = document.getElementById('status');
+const preview = document.getElementById('preview');
+
+let mediaRecorder, recordedChunks = [];
+
+function setStatus(t){ statusEl.innerText = t; }
+
+async function fetchHFAudio(token, model, text){
+  // Call HF Inference API model endpoint. Many TTS models return audio bytes directly.
+  // We POST {inputs: text} and ask for raw audio. HF supports returning audio bytes.
+  const url = `https://api-inference.huggingface.co/models/${encodeURIComponent(model)}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + token,
+      Accept: 'audio/wav',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ inputs: text })
+  });
+  if(!resp.ok){
+    const txt = await resp.text();
+    throw new Error('HF error ' + resp.status + ': ' + txt);
+  }
+  // Try to get arrayBuffer
+  const ab = await resp.arrayBuffer();
+  return new Blob([ab], {type:'audio/wav'});
+}
+
+function splitLines(text){
+  return text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+}
+
+async function generateAndRecord(){
+  const token = document.getElementById('hfToken').value.trim();
+  const model = document.getElementById('hfModel').value.trim();
+  const rawText = document.getElementById('text').value.trim();
+  if(!rawText){ alert('Please enter lyrics/story'); return; }
+  const lines = splitLines(rawText);
+  const mode = document.getElementById('mode').value;
+  const style = document.getElementById('style').value;
+  const secondsPerLine = mode === 'short' ? 3 : 6;
+  setStatus('Preparing...');
+
+  // Step 1: obtain audio (single audio for full text) if possible
+  let audioBlob = null;
+  if(token && model){
+    setStatus('Requesting audio from Hugging Face (may take a few seconds)...');
+    try{
+      // For long text we can send entire text; some models have length limits.
+      audioBlob = await fetchHFAudio(token, model, rawText);
+      setStatus('Audio received from Hugging Face.');
+    }catch(e){
+      console.error(e);
+      setStatus('HuggingFace audio failed: ' + e.message + '. Falling back to browser speech (no recorded audio).');
+      audioBlob = null;
+    }
+  } else {
+    setStatus('No HF token/model provided — using browser speech (audio may not be recorded).');
+  }
+
+  // Step 2: build canvas and animation
+  preview.innerHTML = '';
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.min(window.innerWidth*2, 1280); // high-res capture
+  canvas.height = Math.round(canvas.width * 9/16); // 16:9
+  canvas.style.width = '100%';
+  preview.appendChild(canvas);
+  const ctx = canvas.getContext('2d');
+
+  // Prepares audio element if we have audioBlob
+  let audioEl = null;
+  if(audioBlob){
+    audioEl = document.createElement('audio');
+    audioEl.src = URL.createObjectURL(audioBlob);
+    audioEl.crossOrigin = "anonymous";
+    audioEl.controls = false;
+    audioEl.preload = 'auto';
+    preview.appendChild(audioEl);
+  }
+
+  // Create streams: canvas + audio -> combine -> MediaRecorder
+  const canvasStream = canvas.captureStream(30); // 30 fps
+  let combinedStream = canvasStream;
+
+  if(audioEl){
+    // Create audio context and connect element to destination stream
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const dest = audioCtx.createMediaStreamDestination();
+    const source = audioCtx.createMediaElementSource(audioEl);
+    source.connect(dest);
+    source.connect(audioCtx.destination); // also play to speakers
+    // merge tracks
+    const audioTracks = dest.stream.getAudioTracks();
+    audioTracks.forEach(t => combinedStream.addTrack(t));
+  } else {
+    // No audio blob: we can optionally use SpeechSynthesis to speak the text — but capturing system audio is restricted.
+    // We'll still show visual animation and user can play speech separately.
+  }
+
+  // MediaRecorder set up
+  recordedChunks = [];
+  try{
+    mediaRecorder = new MediaRecorder(combinedStream, { mimeType: 'video/webm;codecs=vp8,opus' });
+  } catch(err){
+    // fallback
+    mediaRecorder = new MediaRecorder(combinedStream);
+  }
+
+  mediaRecorder.ondataavailable = e => { if(e.data && e.data.size>0) recordedChunks.push(e.data); };
+  mediaRecorder.onstop = e => {
+    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'rhymes_video.webm';
+    a.className = 'download';
+    a.innerText = '⬇️ Download Video';
+    preview.appendChild(a);
+    setStatus('Recording finished — download ready.');
+  };
+
+  // Draw loop and timeline
+  const totalDuration = secondsPerLine * lines.length;
+  let startTime = null;
+  let stopped = false;
+
+  function drawFrame(t){
+    if(!startTime) startTime = t;
+    const elapsed = (t - startTime) / 1000;
+    // clear
+    ctx.fillStyle = (style === 'cocomelon') ? '#FFF7E7' : (style==='infobells'? '#F7F8FF':'#FFFFFF');
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    // animated background circles
+    for(let i=0;i<6;i++){
+      const x = (Math.sin((elapsed*0.6 + i)*0.7) * 0.5 + 0.5) * canvas.width;
+      const y = (Math.cos((elapsed*0.4 + i)*0.5) * 0.4 + 0.5) * canvas.height;
+      const r = 60 + 30*Math.sin(elapsed*0.9 + i);
+      ctx.beginPath();
+      ctx.fillStyle = `rgba(${60+30*i},${140+10*i},${200-10*i},0.15)`;
+      ctx.arc(x,y,r,0,Math.PI*2);
+      ctx.fill();
+    }
+
+    // Determine current line index
+    let idx = Math.floor(elapsed / secondsPerLine);
+    if(idx < 0) idx = 0;
+    if(idx >= lines.length) idx = lines.length - 1;
+
+    // Show current line centered
+    const line = lines[idx] || '';
+    ctx.fillStyle = '#222';
+    const fontSize = Math.round(canvas.height * 0.09);
+    ctx.font = `bold ${fontSize}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // draw shadow text
+    ctx.lineWidth = 8;
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.strokeText(line, canvas.width/2, canvas.height*0.55);
+    ctx.fillStyle = '#ff4d7a';
+    ctx.fillText(line, canvas.width/2, canvas.height*0.55);
+
+    // small footer
+    ctx.font = '18px sans-serif';
+    ctx.fillStyle = '#666';
+    ctx.fillText(`Scene ${idx+1} / ${lines.length}`, canvas.width/2, canvas.height*0.92);
+
+    // progress bar
+    const prog = Math.min(elapsed/totalDuration,1);
+    ctx.fillStyle = '#ddd';
+    ctx.fillRect(canvas.width*0.06, canvas.height*0.96, canvas.width*0.88, 6);
+    ctx.fillStyle = '#ff6b6b';
+    ctx.fillRect(canvas.width*0.06, canvas.height*0.96, canvas.width*0.88*prog, 6);
+
+    if(!stopped && elapsed < totalDuration) requestAnimationFrame(drawFrame);
+    else {
+      // stop recording when done
+      stopped = true;
+      setTimeout(()=>{ try{ mediaRecorder.stop(); }catch(e){} }, 200); // small delay
+    }
+  }
+
+  // Start recording then start audio playback
+  mediaRecorder.start();
+  setStatus('Recording started...');
+
+  if(audioEl){
+    audioEl.currentTime = 0;
+    audioEl.play().catch(e=>console.warn('Audio play failed', e));
+  } else {
+    // attempt browser TTS (will not be captured into recorded file on many browsers)
+    const utter = new SpeechSynthesisUtterance(rawText);
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utter);
+  }
+
+  requestAnimationFrame(drawFrame);
+}
+
+// Buttons
+generateBtn.addEventListener('click', async ()=>{
+  generateBtn.disabled = true;
+  stopBtn.disabled = false;
+  try{
+    await generateAndRecord();
+  }catch(e){
+    console.error(e);
+    setStatus('Error: ' + e.message);
+  } finally {
+    generateBtn.disabled = false;
+    stopBtn.disabled = true;
+  }
+});
+stopBtn.addEventListener('click', ()=>{
+  setStatus('Stopping...');
+  try{ window.speechSynthesis.cancel(); }catch(e){}
+  try{ mediaRecorder && mediaRecorder.stop(); }catch(e){}
+});
+
+</script>
+</body>
+</html>
